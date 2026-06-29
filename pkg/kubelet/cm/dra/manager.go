@@ -57,6 +57,9 @@ const draManagerStateFileName = "dra_manager_state"
 // defaultReconcilePeriod is the default reconciliation period to keep all claim info state in sync.
 const defaultReconcilePeriod = 60 * time.Second
 
+// defaultTombstoneGracePeriod is the period for which unprepared claimInfos are tombstoned in the cache.
+const defaultTombstoneGracePeriod = 5 * time.Minute
+
 // The time that DRA drivers have to come back after being unregistered
 // before the kubelet removes their ResourceSlices.
 //
@@ -218,6 +221,18 @@ func (m *Manager) reconcileLoop(ctx context.Context) {
 			logger.Info("Unpreparing pod resources in reconcile loop failed, will retry", "podUID", podClaims.uid, "err", err)
 		}
 	}
+
+	// Clean up expired tombstoned claim info cache entries.
+	_ = m.cache.withLock(logger, func() error {
+		now := time.Now()
+		for key, claimInfo := range m.cache.claimInfo {
+			if claimInfo.isTombstoned() && now.Sub(claimInfo.tombstone.Time) > defaultTombstoneGracePeriod {
+				delete(m.cache.claimInfo, key)
+				logger.V(6).Info("Deleted expired tombstoned claim info cache entry", "claim", klog.KRef(claimInfo.Namespace, claimInfo.ClaimName))
+			}
+		}
+		return nil
+	})
 }
 
 // PrepareResources attempts to prepare all of the required resources
@@ -705,17 +720,13 @@ func (m *Manager) unprepareResources(ctx context.Context, podUID types.UID, name
 
 	// Atomically perform some operations on the claimInfo cache.
 	err := m.cache.withLock(logger, func() error {
-		// TODO(#132978): Re-evaluate this logic to support post-mortem health updates.
-		// As of the initial implementation, we immediately delete the claim info upon
-		// unprepare. This means a late-arriving health update for a terminated pod
-		// will be missed. A future enhancement could be to "tombstone" this entry for
-		// a grace period instead of deleting it.
-
-		// Delete all claimInfos from the cache that have just been unprepared.
+		// Tombstone all claimInfos from the cache that have just been unprepared.
 		for _, claimName := range claimNamesMap {
-			claimInfo, _ := m.cache.get(claimName, namespace)
-			m.cache.delete(claimName, namespace)
-			logger.V(6).Info("Deleted claim info cache entry", "claim", klog.KRef(namespace, claimName), "claimInfoEntry", claimInfo)
+			claimInfo, exists := m.cache.getIncludingTombstones(claimName, namespace)
+			if exists {
+				claimInfo.tombstoneClaim()
+				logger.V(6).Info("Tombstoned claim info cache entry", "claim", klog.KRef(namespace, claimName), "claimInfoEntry", claimInfo)
+			}
 		}
 
 		// Atomically sync the cache back to the checkpoint.
@@ -882,7 +893,7 @@ func (m *Manager) UpdateAllocatedResourcesStatus(pod *v1.Pod, status *v1.PodStat
 				defer m.cache.RUnlock()
 
 				// Use the actual claim name to look up claim info.
-				claimInfo, exists := m.cache.get(actualClaimName, pod.Namespace)
+				claimInfo, exists := m.cache.getIncludingTombstones(actualClaimName, pod.Namespace)
 				if !exists {
 					logger.V(4).Info("Could not find claim info for resource claim", "container", containerSpec.Name, "claimName", actualClaimName)
 					return

@@ -58,6 +58,7 @@ import (
 	"k8s.io/kubernetes/pkg/features"
 	"k8s.io/kubernetes/pkg/kubelet/cm/dra/state"
 	"k8s.io/kubernetes/pkg/kubelet/cm/resourceupdates"
+	"k8s.io/kubernetes/pkg/kubelet/config"
 	"k8s.io/kubernetes/test/utils/ktesting"
 )
 
@@ -2966,4 +2967,101 @@ func TestBuildDeviceHealth(t *testing.T) {
 			assert.Equal(t, tc.wantMessage, got.Message)
 		})
 	}
+}
+
+func TestUpdateAllocatedResourcesStatus_Tombstone(t *testing.T) {
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.ResourceHealthStatusMessage, true)
+	tCtx := ktesting.Init(t)
+	logger := tCtx.Logger()
+	manager, err := NewManager(logger, nil, t.TempDir())
+	require.NoError(t, err)
+
+	directClaimName := "tombstoned-claim"
+	pod := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "pod-tombstone", UID: "pod-tombstone-uid", Namespace: "default"},
+		Spec: v1.PodSpec{
+			Containers: []v1.Container{
+				{Name: "container1", Resources: v1.ResourceRequirements{Claims: []v1.ResourceClaim{{Name: "claim1"}}}},
+			},
+			ResourceClaims: []v1.PodResourceClaim{
+				{Name: "claim1", ResourceClaimName: &directClaimName},
+			},
+		},
+		Status: v1.PodStatus{
+			ResourceClaimStatuses: []v1.PodResourceClaimStatus{
+				{Name: "claim1", ResourceClaimName: &directClaimName},
+			},
+		},
+	}
+
+	claimInfo := &ClaimInfo{
+		ClaimInfoState: state.ClaimInfoState{
+			ClaimUID:    "tombstone-uid",
+			ClaimName:   directClaimName,
+			Namespace:   "default",
+			PodUIDs:     sets.New("pod-tombstone-uid"),
+			DriverState: map[string]state.DriverState{
+				"test-driver": {
+					Devices: []state.Device{
+						{
+							PoolName:   "pool1",
+							DeviceName: "dev1",
+						},
+					},
+				},
+			},
+		},
+	}
+
+	manager.cache.add(claimInfo)
+
+	// Set the device to be healthy.
+	devices := []state.DeviceHealth{
+		{
+			PoolName:   "pool1",
+			DeviceName: "dev1",
+			Health:     state.DeviceHealthStatusHealthy,
+			Message:    "Device is operating normally",
+		},
+	}
+	_, err = manager.healthInfoCache.updateHealthInfo(logger, "test-driver", devices)
+	require.NoError(t, err)
+
+	// Tombstone the claim (mimicking what happens in unprepareResources).
+	claimInfo.tombstoneClaim()
+
+	// 1. Verify that the cache's get method returns false (treating it as deleted for active use).
+	_, exists := manager.cache.get(directClaimName, "default")
+	assert.False(t, exists, "Tombstoned claim should not be returned by standard get method")
+
+	// 2. Verify that UpdateAllocatedResourcesStatus can still retrieve the tombstoned claim.
+	status := &v1.PodStatus{
+		ContainerStatuses: []v1.ContainerStatus{
+			{Name: "container1"},
+		},
+	}
+	manager.UpdateAllocatedResourcesStatus(pod, status)
+	require.Len(t, status.ContainerStatuses, 1)
+	require.Len(t, status.ContainerStatuses[0].AllocatedResourcesStatus, 1)
+	assert.Equal(t, v1.ResourceName("claim:claim1"), status.ContainerStatuses[0].AllocatedResourcesStatus[0].Name)
+	assert.Equal(t, v1.ResourceHealthStatusHealthy, status.ContainerStatuses[0].AllocatedResourcesStatus[0].Resources[0].Health)
+
+	// 3. Verify tombstone GC: set tombstone timestamp to 6 minutes ago (past 5 minute grace period).
+	tombstoneTime := metav1.NewTime(time.Now().Add(-6 * time.Minute))
+	claimInfo.tombstone = &tombstoneTime
+
+	// Stub activePods and sourcesReady.
+	manager.activePods = func() []*v1.Pod {
+		return nil
+	}
+	manager.sourcesReady = config.NewSourcesReady(func(sourcesSeen sets.Set[string]) bool {
+		return true
+	})
+
+	// Run reconcileLoop.
+	manager.reconcileLoop(tCtx)
+
+	// Verify that the claim info is now permanently removed from the cache.
+	_, exists = manager.cache.getIncludingTombstones(directClaimName, "default")
+	assert.False(t, exists, "Expired tombstoned claim should be garbage collected from the cache")
 }

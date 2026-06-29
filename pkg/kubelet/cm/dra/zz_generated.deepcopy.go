@@ -25,6 +25,10 @@ package dra
 func (in *ClaimInfo) DeepCopyInto(out *ClaimInfo) {
 	*out = *in
 	in.ClaimInfoState.DeepCopyInto(&out.ClaimInfoState)
+	if in.tombstone != nil {
+		in, out := &in.tombstone, &out.tombstone
+		*out = (*in).DeepCopy()
+	}
 	return
 }
 

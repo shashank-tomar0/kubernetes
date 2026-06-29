@@ -26,6 +26,7 @@ import (
 	"github.com/go-logr/logr"
 
 	resourceapi "k8s.io/api/resource/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/component-base/metrics"
@@ -41,6 +42,9 @@ import (
 type ClaimInfo struct {
 	state.ClaimInfoState
 	prepared bool
+	// tombstone represents the time when the claimInfo was unprepared.
+	// If nil, the claim is not tombstoned.
+	tombstone *metav1.Time
 }
 
 // claimInfoCache is a cache of processed resource claims keyed by namespace/claimname.
@@ -115,6 +119,17 @@ func (info *ClaimInfo) setPrepared() {
 // isPrepared checks if claim info is prepared or not.
 func (info *ClaimInfo) isPrepared() bool {
 	return info.prepared
+}
+
+// tombstoneClaim marks the claim info as tombstoned with the current time.
+func (info *ClaimInfo) tombstoneClaim() {
+	now := metav1.Now()
+	info.tombstone = &now
+}
+
+// isTombstoned checks if claim info is tombstoned.
+func (info *ClaimInfo) isTombstoned() bool {
+	return info.tombstone != nil
 }
 
 // cdiDevicesAsList returns a list of CDIDevices from the provided claim info.
@@ -208,12 +223,21 @@ func (cache *claimInfoCache) add(info *ClaimInfo) {
 
 // contains checks to see if a specific claim info object is already in the cache.
 func (cache *claimInfoCache) contains(claimName, namespace string) bool {
-	_, exists := cache.claimInfo[namespace+"/"+claimName]
+	_, exists := cache.get(claimName, namespace)
 	return exists
 }
 
-// get gets a specific claim info object from the cache.
+// get gets a specific claim info object from the cache. Tombstoned claims are ignored.
 func (cache *claimInfoCache) get(claimName, namespace string) (*ClaimInfo, bool) {
+	info, exists := cache.claimInfo[namespace+"/"+claimName]
+	if exists && info.isTombstoned() {
+		return nil, false
+	}
+	return info, exists
+}
+
+// getIncludingTombstones gets a specific claim info object from the cache, including tombstoned ones.
+func (cache *claimInfoCache) getIncludingTombstones(claimName, namespace string) (*ClaimInfo, bool) {
 	info, exists := cache.claimInfo[namespace+"/"+claimName]
 	return info, exists
 }
@@ -229,6 +253,9 @@ func (cache *claimInfoCache) delete(claimName, namespace string) {
 // to check if pod can enter termination status
 func (cache *claimInfoCache) hasPodReference(uid types.UID) bool {
 	for _, claimInfo := range cache.claimInfo {
+		if claimInfo.isTombstoned() {
+			continue
+		}
 		if claimInfo.hasPodReference(uid) {
 			return true
 		}
@@ -245,6 +272,9 @@ func (cache *claimInfoCache) hasPodReference(uid types.UID) bool {
 func (cache *claimInfoCache) claimNamesForPod(uid types.UID) []string {
 	var claimNames []string
 	for _, claimInfo := range cache.claimInfo {
+		if claimInfo.isTombstoned() {
+			continue
+		}
 		if claimInfo.hasPodReference(uid) {
 			claimNames = append(claimNames, claimInfo.ClaimName)
 		}
@@ -256,6 +286,9 @@ func (cache *claimInfoCache) claimNamesForPod(uid types.UID) []string {
 func (cache *claimInfoCache) syncToCheckpoint() error {
 	claimInfoStateList := make(state.ClaimInfoStateList, 0, len(cache.claimInfo))
 	for _, infoClaim := range cache.claimInfo {
+		if infoClaim.isTombstoned() {
+			continue
+		}
 		claimInfoStateList = append(claimInfoStateList, infoClaim.ClaimInfoState)
 	}
 	checkpoint, err := state.NewCheckpoint(claimInfoStateList)
